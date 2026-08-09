@@ -1,0 +1,5 @@
+# PGQ extension
+comment = 'Lightweight Change Data Capture (CDC) and queuing engine'
+default_version = '0.0.1'
+relocatable = false
+schema = pgq
