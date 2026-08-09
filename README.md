@@ -1,76 +1,71 @@
 # PGQ (Postgres Queue)
 
-**PGQ** is a high-performance, lightweight Change Data Capture (CDC) and queuing solution built natively in PostgreSQL using PL/pgSQL, event triggers, and `FOR UPDATE SKIP LOCKED` concurrency control.
+A lightweight Change Data Capture (CDC) and queuing system built natively in PostgreSQL using PL/pgSQL, triggers, and `FOR UPDATE SKIP LOCKED`.
 
 ---
 
-## Features
+## Architecture
 
-- **Native Trigger-Based CDC**: Capture `INSERT`, `UPDATE`, and `DELETE` operations automatically across target tables.
-- **Multi-Topic Per Target**: Multiple streams/topics can monitor the same target table with independent configurations.
-- **Unified Payload**: Mutations are recorded with `old` and `new` row states merged into a single `JSONB` document (`{"old": ..., "new": ...}`).
-- **High-Throughput Concurrency**: Consumes queues in batches using `FOR UPDATE SKIP LOCKED` without blocking writer transactions.
-- **Audit Logging**: Completed (`pgq_release`) or canceled (`pgq_revert`) queue items are archived into `pgq.queue_log` with detailed remarks.
-- **Time-Ordered UUIDs**: Natively powered by UUIDv7 for clustered indexing and chronologically sequential keys.
+All objects reside in the `pgq` schema.
 
----
+- **`pgq.config`**: Stores table-to-topic trigger rules.
+- **`pgq.queue`**: Pending event queue.
+- **`pgq.queue_log`**: Audit history for released or reverted queue items.
 
-## Data Model
+### Data Model: `pgq.config`
 
-All PGQ objects reside inside the isolated `pgq` schema.
-
-### `pgq.config`
-Stores table-to-topic monitoring settings.
-
-| Column | Type | Constraints | Description |
+| Column | Type | Constraints | Notes |
 | :--- | :--- | :--- | :--- |
-| `id` | `UUID` | Primary Key | UUIDv7 generated automatically. |
+| `id` | `UUID` | Primary Key | Auto-generated UUIDv7. |
 | `schema_table` | `VARCHAR` | NOT NULL | Target table (`schema.table`). |
-| `topic` | `VARCHAR` | NOT NULL | Assigned queue stream/topic name. |
-| `description` | `TEXT` | NULL | Optional metadata/notes. |
-| `is_insert` | `BOOLEAN` | Default `FALSE` | Enable `INSERT` event monitoring. |
-| `is_update` | `BOOLEAN` | Default `FALSE` | Enable `UPDATE` event monitoring. |
-| `is_delete` | `BOOLEAN` | Default `FALSE` | Enable `DELETE` event monitoring. |
-| `created_at` | `BIGINT` | Epoch ms | Record creation timestamp (immutable on update). |
-| `created_by` | `VARCHAR` | `CURRENT_USER` | Creator role (immutable on update). |
-| `updated_at` | `BIGINT` | Epoch ms | Last modification timestamp. |
-| `updated_by` | `VARCHAR` | `CURRENT_USER` | Last modification database user. |
-| `deleted_at` | `BIGINT` | NULL | Epoch ms timestamp when soft-deleted. |
-| `deleted_by` | `VARCHAR` | NULL | User who performed soft deletion. |
+| `topic` | `VARCHAR` | NOT NULL | Queue stream name. |
+| `description` | `TEXT` | NULL | Setup metadata. |
+| `is_insert` | `BOOLEAN` | Default `FALSE` | Track `INSERT` events. |
+| `is_update` | `BOOLEAN` | Default `FALSE` | Track `UPDATE` events. |
+| `is_delete` | `BOOLEAN` | Default `FALSE` | Track `DELETE` events. |
+| `created_at` | `BIGINT` | NOT NULL | Creation epoch ms (immutable). |
+| `created_by` | `VARCHAR` | NOT NULL | Postgres creator user. |
+| `updated_at` | `BIGINT` | NOT NULL | Last update epoch ms. |
+| `updated_by` | `VARCHAR` | NOT NULL | Postgres modifier user. |
+| `deleted_at` | `BIGINT` | NULL | Soft-delete epoch ms. |
+| `deleted_by` | `VARCHAR` | NULL | Postgres soft-deletion user. |
 
 > Unique Constraint: `(schema_table, topic)`
 
-### `pgq.queue`
-Active pending queue queue events.
+---
 
-| Column | Type | Description |
-| :--- | :--- | :--- |
-| `id` | `UUID` | Primary Key (UUIDv7). |
-| `schema_table` | `VARCHAR` | Source table (`schema.table`). |
-| `topic` | `VARCHAR` | Targeted topic stream. |
-| `action` | `VARCHAR(10)` | `INSERT`, `UPDATE`, or `DELETE`. |
-| `queue_remark` | `TEXT` | Lifecycle processing notes/status. |
-| `data` | `JSONB` | JSON object containing `{"old": ..., "new": ...}` payloads. |
-| `batch_id` | `UUID` | Assigned lock batch UUID (NULL if unassigned). |
-| `created_at` | `BIGINT` | Epoch timestamp (ms). |
-| `created_by` | `VARCHAR` | Database user that executed the target mutation. |
+## API Summary
 
-### `pgq.queue_log`
-Historical audit log for released (consumed) or reverted (canceled) queue items.
+- **`pgq.pgq_update()`**: Internal trigger function appending events (`INSERT`, `UPDATE`, `DELETE`) to `pgq.queue`. Merges `old`/`new` row state into a single `JSONB` column.
+- **`pgq.pgq_create(...)`**: Configures monitoring rules in `pgq.config` and manages target table triggers.
+- **`pgq.pgq_drop(...)`**: Soft-deletes configuration rules and removes associated triggers.
+- **`pgq.pgq_assign(...)`**: Locks pending queue items using `SKIP LOCKED` and returns a generated `batch_id`.
+- **`pgq.pgq_lookup(...)`**: Retrieves active queue records locked under a `batch_id`.
+- **`pgq.pgq_unassign(...)`**: Unlocks items for a `batch_id` (`batch_id = NULL`) so they can be re-processed.
+- **`pgq.pgq_release(...)`**: Archives consumed items to `pgq.queue_log` and removes them from `pgq.queue`.
+- **`pgq.pgq_revert(...)`**: Archives item/batch as canceled and hard-deletes from `pgq.queue`.
+- **`pgq.pgq_help()`**: Displays dynamic function signatures and documentation.
 
 ---
 
-## API Reference
+## Installation
 
-### `pgq.pgq_create(...)`
-Registers table event tracking in `pgq.config` and automatically attaches/refreshes event triggers on the target table.
+Run the installation script against your PostgreSQL 13+ database:
+
+## Quickstart
 
 ```sql
-SELECT pgq.pgq_create(
-    p_schema_table => 'public.orders',
-    p_topic        => 'order_sync',
-    p_is_insert    => TRUE,
-    p_is_update    => TRUE,
-    p_is_delete    => FALSE,
-    p_description  => 'Monitor orders for real-time inventory sync'
-);
+-- 1. Register a table topic
+SELECT pgq.pgq_create('public.orders', 'order_events', true, true, false, 'Track orders');
+
+-- 2. Lock a batch for processing (Worker)
+SELECT pgq.pgq_assign('order_events', 50) AS batch_id;
+
+-- 3. Read locked batch payload
+SELECT * FROM pgq.pgq_lookup('YOUR_BATCH_ID'::uuid);
+
+-- 4. Finish batch lifecycle
+SELECT pgq.pgq_release('YOUR_BATCH_ID'::uuid);   -- Success: Archive & Purge
+SELECT pgq.pgq_unassign('YOUR_BATCH_ID'::uuid);  -- Failed: Return to Queue
+SELECT pgq.pgq_revert('YOUR_BATCH_ID'::uuid);    -- Cancel: Archive & Delete
+```
